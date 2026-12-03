@@ -168,16 +168,20 @@ class TailscaleMonitor(private val context: Context) {
         }
         activeVpnNetwork = foundVpn
         activeLanNetwork = foundLan
-        val vpnActive = foundVpn != null
-
-        val linkDomain = foundVpn?.let { network ->
+        val vpnDomains = foundVpn?.let { network ->
             runCatching {
                 connectivityManager.getLinkProperties(network)
                     ?.domains
                     ?.split(",", " ", ";")
                     ?.map { it.trim().trimStart('.') }
-                    ?.firstOrNull { it.contains(".ts.net", ignoreCase = true) || it.isNotBlank() }
-            }.getOrNull()
+                    .orEmpty()
+            }.getOrDefault(emptyList())
+        }.orEmpty()
+        val hasTailscaleVpnDomain = vpnDomains.any {
+            it.contains(".ts.net", ignoreCase = true)
+        }
+        val linkDomain = vpnDomains.firstOrNull {
+            it.contains(".ts.net", ignoreCase = true)
         } ?: cachedPtrDomain
 
         var ipv4: String? = null
@@ -205,7 +209,9 @@ class TailscaleMonitor(private val context: Context) {
         }
 
         return TailscaleLinkState(
-            isVpnActive = vpnActive || ipv4 != null,
+            // This field represents a usable Tailscale tunnel, not any VPN app.
+            // A generic VPN must not be reported as a connected tailnet.
+            isVpnActive = ipv4 != null || ipv6 != null || hasTailscaleVpnDomain,
             tailscaleIpv4 = ipv4,
             tailscaleIpv6 = ipv6,
             interfaceName = ifaceName,

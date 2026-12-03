@@ -241,14 +241,14 @@ fun AgentManagerScreen(
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = "1-Line Installer for ThinkStation P920 & Laptops",
+                            text = "Installer Download for ThinkStation P920 & Laptops",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurface,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
                     Text(
-                        text = "Run once on any computer already on Tailscale to auto-download bridge.py and join this hub.",
+                        text = "Downloads the installer only. Inspect it first, then run it manually (Linux: less hermes-mesh-install.sh; Windows: Get-Content .\\hermes-mesh-install.ps1).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -260,7 +260,7 @@ fun AgentManagerScreen(
                             onClick = {
                                 val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 cb.setPrimaryClip(ClipData.newPlainText("Linux/macOS Hermes Installer", linuxCmd))
-                                onShowToast("Copied Linux/macOS 1-line installer")
+                                onShowToast("Copied Linux/macOS installer download command")
                             },
                             modifier = Modifier
                                 .weight(1f)
@@ -274,7 +274,7 @@ fun AgentManagerScreen(
                             onClick = {
                                 val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 cb.setPrimaryClip(ClipData.newPlainText("Windows Hermes Installer", winCmd))
-                                onShowToast("Copied Windows PowerShell 1-line installer")
+                                onShowToast("Copied Windows installer download command")
                             },
                             modifier = Modifier
                                 .weight(1f)

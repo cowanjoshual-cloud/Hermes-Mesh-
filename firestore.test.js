@@ -233,6 +233,65 @@ test("AppBlueprint, DynamicRule, and DynamicWidget: live reshaping schema enforc
     })
   );
 
+  // Enabled rules must use only implemented trigger/action combinations.
+  const ruleCollection = aliceDb.collection("users").doc(ALICE_UID).collection("rules");
+  const ruleBase = {
+    userId: ALICE_UID,
+    name: "Legacy compatibility test",
+    triggerType: "ON_KEYWORD",
+    triggerFilter: "gpu",
+    actionType: "FORWARD_TO_AGENT",
+    actionTarget: "hermes-p920",
+    actionPayload: "Inspect GPU workload",
+    enabled: true,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+
+  await assertFails(ruleCollection.doc("unsupported_trigger").set({
+    ...ruleBase,
+    triggerType: "ON_AGENT_ONLINE",
+  }));
+  await assertFails(ruleCollection.doc("unsupported_action").set({
+    ...ruleBase,
+    actionType: "START_AGENT_DM",
+  }));
+  await assertFails(ruleCollection.doc("empty_keyword").set({
+    ...ruleBase,
+    triggerFilter: "",
+  }));
+
+  // Keep legacy definitions readable and disable-able, but never re-enable them
+  // until the corresponding trigger and action are implemented.
+  await assertSucceeds(ruleCollection.doc("legacy_disabled").set({
+    ...ruleBase,
+    triggerType: "ON_AGENT_ONLINE",
+    actionType: "START_AGENT_DM",
+    enabled: false,
+  }));
+  await assertFails(ruleCollection.doc("legacy_disabled").update({
+    enabled: true,
+    updatedAt: new Date(Date.now() - 500),
+  }));
+  await assertSucceeds(ruleCollection.doc("legacy_disabled").update({
+    enabled: false,
+    updatedAt: new Date(Date.now() - 400),
+  }));
+  await assertSucceeds(ruleCollection.doc("future_disabled").set({
+    ...ruleBase,
+    triggerType: "ON_FUTURE_EVENT",
+    actionType: "FUTURE_ACTION",
+    enabled: false,
+  }));
+  await assertFails(ruleCollection.doc("future_disabled").update({
+    enabled: true,
+    updatedAt: new Date(Date.now() - 300),
+  }));
+  await assertSucceeds(ruleCollection.doc("future_disabled").update({
+    enabled: false,
+    updatedAt: new Date(Date.now() - 200),
+  }));
+
   // Widget creation & validation
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).collection("widgets").doc("widget_1").set({

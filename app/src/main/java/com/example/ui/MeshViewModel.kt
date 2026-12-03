@@ -9,6 +9,7 @@ import com.example.ai.JarvisOrchestrator
 import com.example.ai.JarvisVoiceEngine
 import com.example.ai.RulePatchSpec
 import com.example.data.HermesMeshRepository
+import com.example.data.cloud.AutomationRulePolicy
 import com.example.data.cloud.CloudMeshRepository
 import com.example.data.cloud.DynamicRuleCloud
 import com.example.data.cloud.DynamicWidgetCloud
@@ -328,10 +329,18 @@ class MeshViewModel(
                 )
 
                 // Check if remote Hermes embedded a live reshape patch
+                // Remote nodes may suggest patches, but incoming chat is untrusted data.
+                // Never apply remote blueprint or automation changes automatically.
                 jarvisOrchestrator.extractHermesPatch(body)?.let { (bpPatch, rulePatch) ->
-                    if (bpPatch != null) applyPatchAndSave(bpPatch, "Reshaped by $sender")
-                    if (rulePatch != null) saveRuleSpec(rulePatch)
-                    speakAndLogJarvis("$sender dynamically updated your Mesh blueprint.")
+                    val proposed = buildList {
+                        if (bpPatch != null) add("blueprint")
+                        if (rulePatch != null) add("automation rule")
+                    }.joinToString(" and ")
+                    if (proposed.isNotBlank()) {
+                        speakAndLogJarvis(
+                            "$sender proposed a $proposed change. It was not applied; operator approval is required."
+                        )
+                    }
                 }
 
                 // Evaluate dynamic automation rules
@@ -620,6 +629,28 @@ class MeshViewModel(
         threadId: String,
         speakResult: Boolean
     ) {
+        // Model output is a proposal, not an authorization token. Keep discovery,
+        // status pings and opening OS settings available; gate all side effects.
+        val approvalRequiredActions = setOf(
+            "CREATE_THREAD",
+            "SEND_MESSAGE",
+            "PAUSE_DM",
+            "RESUME_DM",
+            "ROLLBACK_BLUEPRINT",
+            "RESHAPE_APP",
+            "ADD_RULE",
+            "ADD_WIDGET"
+        )
+        if (plan.actionType in approvalRequiredActions) {
+            speakAndLogJarvis(
+                "Jarvis proposed ${plan.actionType}, but did not execute it. " +
+                    "Operator approval is required. Proposed response: ${plan.spokenReply}",
+                threadId,
+                speakResult
+            )
+            return
+        }
+
         speakAndLogJarvis(plan.spokenReply, threadId, speakResult)
 
         when (plan.actionType) {
@@ -832,6 +863,16 @@ class MeshViewModel(
     }
 
     fun saveRuleSpec(spec: RulePatchSpec, existingId: String? = null) {
+        val validationError = AutomationRulePolicy.validationError(
+            triggerType = spec.triggerType,
+            triggerFilter = spec.triggerFilter,
+            actionType = spec.actionType,
+            enabled = true
+        )
+        if (validationError != null) {
+            cloudErrorFlow.value = validationError
+            return
+        }
         viewModelScope.launch {
             cloudRepository.saveRule(
                 ruleId = existingId ?: "rule_${UUID.randomUUID().toString().take(8)}",
@@ -847,6 +888,17 @@ class MeshViewModel(
     }
 
     fun toggleRuleEnabled(rule: DynamicRuleCloud) {
+        val nextEnabled = !rule.enabled
+        val validationError = AutomationRulePolicy.validationError(
+            triggerType = rule.triggerType,
+            triggerFilter = rule.triggerFilter,
+            actionType = rule.actionType,
+            enabled = nextEnabled
+        )
+        if (validationError != null) {
+            cloudErrorFlow.value = "Cannot enable this legacy rule: $validationError"
+            return
+        }
         viewModelScope.launch {
             cloudRepository.saveRule(
                 ruleId = rule.id,
@@ -856,7 +908,7 @@ class MeshViewModel(
                 actionType = rule.actionType,
                 actionTarget = rule.actionTarget,
                 actionPayload = rule.actionPayload,
-                enabled = !rule.enabled
+                enabled = nextEnabled
             )
         }
     }
@@ -988,9 +1040,9 @@ class MeshViewModel(
             ConnectionMode.CLIENT -> state.settings.hubHost.ifBlank { "<hub-tailscale-ip>" }
         }
         return if (windows) {
-            "irm http://$host:${state.settings.httpPort}/install.ps1 | iex"
+            "Invoke-WebRequest -Uri \"http://$host:${state.settings.httpPort}/install.ps1\" -OutFile .\\hermes-mesh-install.ps1"
         } else {
-            "curl -fsSL http://$host:${state.settings.httpPort}/install.sh | bash"
+            "curl -fsSL \"http://$host:${state.settings.httpPort}/install.sh\" -o hermes-mesh-install.sh"
         }
     }
 

@@ -185,9 +185,16 @@ class CloudMeshRepository(
             val cleanId = sanitizeId(threadId)
             val threadRef = db.collection("users").document(uid).collection("threads").document(cleanId)
             docPath = threadRef.path
-            val msgs = threadRef.collection("messages").limit(200).get().await()
-            for (doc in msgs.documents) {
-                doc.reference.delete().await()
+            // Firestore does not cascade-delete subcollections when a parent document is removed.
+            // Drain the complete message collection in bounded batches before deleting the thread.
+            val messagesRef = threadRef.collection("messages")
+            while (true) {
+                val page = messagesRef.limit(200).get().await()
+                if (page.isEmpty) break
+
+                val batch = db.batch()
+                page.documents.forEach { document -> batch.delete(document.reference) }
+                batch.commit().await()
             }
             threadRef.delete().await()
             Result.success(Unit)
@@ -365,8 +372,17 @@ class CloudMeshRepository(
             val cleanId = sanitizeId(ruleId)
             val docRef = db.collection("users").document(uid).collection("rules").document(cleanId)
             docPath = docRef.path
-            val cleanTrigger = if (triggerType in ALLOWED_TRIGGERS) triggerType else "ON_KEYWORD"
-            val cleanAction = if (actionType in ALLOWED_ACTIONS) actionType else "FORWARD_TO_AGENT"
+            val validationError = AutomationRulePolicy.validationError(
+                triggerType = triggerType,
+                triggerFilter = triggerFilter,
+                actionType = actionType,
+                enabled = enabled
+            )
+            if (validationError != null) {
+                return Result.failure(IllegalArgumentException(validationError))
+            }
+            val cleanTrigger = triggerType
+            val cleanAction = actionType
             val existing = docRef.get().await()
             if (existing.exists()) {
                 docRef.update(
@@ -595,8 +611,6 @@ class CloudMeshRepository(
     companion object {
         private val ALLOWED_THREAD_MODES = setOf("ALL_HANDS", "MULTI_SELECT", "AGENT_DM", "JARVIS")
         private val ALLOWED_MESSAGE_TYPES = setOf("CHAT", "REPLY", "JARVIS", "SYSTEM", "AGENT_DM")
-        private val ALLOWED_TRIGGERS = setOf("ON_MESSAGE_RECEIVED", "ON_KEYWORD", "ON_AGENT_ONLINE", "ON_MANUAL_BUTTON")
-        private val ALLOWED_ACTIONS = setOf("FORWARD_TO_AGENT", "SEND_PROMPT", "SPEAK_TTS", "START_AGENT_DM", "APPLY_THEME_PRESET")
         private val ALLOWED_WIDGET_TYPES = setOf("QUICK_PROMPT", "STATUS_BANNER", "TELEMETRY_CARD", "MACRO_BUTTON")
     }
 }

@@ -220,6 +220,11 @@ fun TailnetSheet(
                         .testTag("hub_host_input")
                 )
             } else {
+                Text(
+                    text = "Installer commands download scripts only. Inspect each file before running it.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -228,7 +233,7 @@ fun TailnetSheet(
                         onClick = {
                             val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cb.setPrimaryClip(ClipData.newPlainText("Linux installer", buildOneLineInstaller(false)))
-                            onShowToast("Copied Linux/macOS 1-line installer")
+                            onShowToast("Copied Linux/macOS installer download command")
                         },
                         modifier = Modifier.weight(1f)
                     ) {
@@ -240,7 +245,7 @@ fun TailnetSheet(
                         onClick = {
                             val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cb.setPrimaryClip(ClipData.newPlainText("Windows installer", buildOneLineInstaller(true)))
-                            onShowToast("Copied Windows PowerShell installer")
+                            onShowToast("Copied Windows installer download command")
                         },
                         modifier = Modifier.weight(1f)
                     ) {

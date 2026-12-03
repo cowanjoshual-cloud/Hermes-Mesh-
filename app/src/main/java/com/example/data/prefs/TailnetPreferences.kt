@@ -10,12 +10,30 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.ConnectionMode
 import com.example.model.TailnetSettings
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
 private val Context.tailnetDataStore: DataStore<Preferences> by preferencesDataStore(name = "tailnet_settings")
 
 class TailnetPreferences(private val context: Context) {
+
+    init {
+        // Migrate existing plaintext API keys once, without blocking app startup.
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            runCatching {
+                context.tailnetDataStore.edit { prefs ->
+                    val legacy = prefs[Keys.TAILSCALE_API_KEY].orEmpty()
+                    if (legacy.isNotBlank() && !TailnetSecretCipher.isEncrypted(legacy)) {
+                        prefs[Keys.TAILSCALE_API_KEY] = TailnetSecretCipher.encrypt(legacy)
+                    }
+                }
+            }
+        }
+    }
 
     private object Keys {
         val CONNECTION_MODE = stringPreferencesKey("connection_mode")
@@ -49,7 +67,7 @@ class TailnetPreferences(private val context: Context) {
             voiceEnabled = prefs[Keys.VOICE_ENABLED] ?: true,
             jarvisAutoBoot = prefs[Keys.JARVIS_AUTO_BOOT] ?: true,
             setupCompleted = prefs[Keys.SETUP_COMPLETED] ?: false,
-            tailscaleApiKey = prefs[Keys.TAILSCALE_API_KEY] ?: "",
+            tailscaleApiKey = TailnetSecretCipher.decrypt(prefs[Keys.TAILSCALE_API_KEY] ?: ""),
             jarvisVoiceName = prefs[Keys.JARVIS_VOICE_NAME]?.ifBlank { "Charon" } ?: "Charon"
         )
     }
@@ -72,7 +90,7 @@ class TailnetPreferences(private val context: Context) {
                 voiceEnabled = prefs[Keys.VOICE_ENABLED] ?: true,
                 jarvisAutoBoot = prefs[Keys.JARVIS_AUTO_BOOT] ?: true,
                 setupCompleted = prefs[Keys.SETUP_COMPLETED] ?: false,
-                tailscaleApiKey = prefs[Keys.TAILSCALE_API_KEY] ?: "",
+                tailscaleApiKey = TailnetSecretCipher.decrypt(prefs[Keys.TAILSCALE_API_KEY] ?: ""),
                 jarvisVoiceName = prefs[Keys.JARVIS_VOICE_NAME]?.ifBlank { "Charon" } ?: "Charon"
             )
             val updated = transform(current)
@@ -87,7 +105,7 @@ class TailnetPreferences(private val context: Context) {
             prefs[Keys.VOICE_ENABLED] = updated.voiceEnabled
             prefs[Keys.JARVIS_AUTO_BOOT] = updated.jarvisAutoBoot
             prefs[Keys.SETUP_COMPLETED] = updated.setupCompleted
-            prefs[Keys.TAILSCALE_API_KEY] = updated.tailscaleApiKey.trim().take(256)
+            prefs[Keys.TAILSCALE_API_KEY] = TailnetSecretCipher.encrypt(updated.tailscaleApiKey.trim().take(256))
             prefs[Keys.JARVIS_VOICE_NAME] = updated.jarvisVoiceName.ifBlank { "Charon" }.take(32)
         }
     }

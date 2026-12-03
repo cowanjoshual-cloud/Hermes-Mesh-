@@ -158,16 +158,22 @@ service cloud.firestore {
              data.name.size() >= 1 &&
              data.name.size() <= 64 &&
              data.triggerType is string &&
-             data.triggerType in ['ON_MESSAGE_RECEIVED', 'ON_KEYWORD', 'ON_AGENT_ONLINE', 'ON_MANUAL_BUTTON'] &&
+             data.triggerType.size() >= 1 &&
+             data.triggerType.size() <= 64 &&
              data.triggerFilter is string &&
              data.triggerFilter.size() <= 128 &&
              data.actionType is string &&
-             data.actionType in ['FORWARD_TO_AGENT', 'SEND_PROMPT', 'SPEAK_TTS', 'START_AGENT_DM', 'APPLY_THEME_PRESET'] &&
+             data.actionType.size() >= 1 &&
+             data.actionType.size() <= 64 &&
              data.actionTarget is string &&
              data.actionTarget.size() <= 64 &&
              data.actionPayload is string &&
              data.actionPayload.size() <= 1000 &&
              data.enabled is bool &&
+             (!data.enabled ||
+               (data.triggerType in ['ON_MESSAGE_RECEIVED', 'ON_KEYWORD'] &&
+                data.actionType in ['FORWARD_TO_AGENT', 'SPEAK_TTS', 'APPLY_THEME_PRESET'] &&
+                (data.triggerType != 'ON_KEYWORD' || data.triggerFilter.size() > 0))) &&
              data.createdAt is timestamp &&
              data.createdAt <= request.time &&
              data.updatedAt is timestamp &&
