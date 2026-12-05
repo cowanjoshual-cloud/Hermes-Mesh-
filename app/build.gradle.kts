@@ -9,6 +9,8 @@ plugins {
   alias(libs.plugins.kotlin.serialization)
 }
 
+val sideBySidePrivate = providers.gradleProperty("sideBySidePrivate").orNull == "true"
+
 android {
   namespace = "com.example"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
@@ -19,6 +21,11 @@ android {
     targetSdk = 36
     versionCode = 6
     versionName = "6.0"
+    manifestPlaceholders["appLabel"] = "@string/app_name"
+    buildConfigField("boolean", "PRIVATE_ROOM_ONLY", "false")
+    val privateMeshRoomUrl = providers.gradleProperty("privateMeshRoomUrl").orElse("").get()
+    require(privateMeshRoomUrl.none { it.isISOControl() || it == '"' || it == '\\' })
+    buildConfigField("String", "PRIVATE_MESH_ROOM_URL", "\"" + privateMeshRoomUrl + "\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -51,6 +58,11 @@ android {
       signingConfig = signingConfigs.getByName("release")
     }
     debug {
+      if (sideBySidePrivate) {
+        applicationIdSuffix = ".private"
+        manifestPlaceholders["appLabel"] = "Hermes Mesh Private"
+        buildConfigField("boolean", "PRIVATE_ROOM_ONLY", "true")
+      }
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("debugConfig")

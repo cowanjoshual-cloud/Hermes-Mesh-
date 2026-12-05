@@ -14,15 +14,15 @@ class HermesMeshApp : Application() {
         private set
     lateinit var tailscaleMonitor: TailscaleMonitor
         private set
-    lateinit var repository: HermesMeshRepository
-        private set
+    val repository: HermesMeshRepository by lazy {
+        HermesMeshRepository(database, preferences, tailscaleMonitor)
+    }
 
     override fun onCreate() {
         super.onCreate()
         database = HermesDatabase.build(this)
         preferences = TailnetPreferences(this)
         tailscaleMonitor = TailscaleMonitor(this)
-        repository = HermesMeshRepository(database, preferences, tailscaleMonitor)
     }
 
     companion object {

@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -76,7 +77,8 @@ fun AuthSplashScreen(
     currentUser: FirebaseUser?,
     initialOperatorName: String,
     onConfirmAndBoot: (operatorName: String, user: FirebaseUser) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onOpenPrivateRoom: (() -> Unit)? = null
 ) {
     val tokens = LocalTokyoTokens.current
     val context = LocalContext.current
@@ -296,6 +298,11 @@ fun AuthSplashScreen(
                                 },
                                 fontWeight = FontWeight.SemiBold
                             )
+                        }
+                    }
+                    onOpenPrivateRoom?.let { openRoom ->
+                        TextButton(onClick = openRoom, modifier = Modifier.fillMaxWidth()) {
+                            Text("Open private room")
                         }
                     }
                 }

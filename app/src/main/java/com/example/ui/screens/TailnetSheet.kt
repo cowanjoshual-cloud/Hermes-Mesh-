@@ -77,7 +77,8 @@ fun TailnetSheet(
     onSaveTailscaleApiKey: (String) -> Unit = {},
     onSignOut: () -> Unit,
     buildOneLineInstaller: (windows: Boolean) -> String,
-    onShowToast: (String) -> Unit
+    onShowToast: (String) -> Unit,
+    onOpenPrivateRoom: (() -> Unit)? = null
 ) {
     val tokens = LocalTokyoTokens.current
     val context = LocalContext.current
@@ -184,6 +185,12 @@ fun TailnetSheet(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Run Jarvis Tailnet Auto-Discovery")
+                }
+            }
+
+            onOpenPrivateRoom?.let { openRoom ->
+                OutlinedButton(onClick = openRoom, modifier = Modifier.fillMaxWidth()) {
+                    Text("Open private room")
                 }
             }
 

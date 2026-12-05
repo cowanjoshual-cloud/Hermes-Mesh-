@@ -1,251 +1,320 @@
 #!/usr/bin/env python3
-"""
-Hermes bridge - one per computer.
+"""Join a private Mesh room using a persistent local Hermes session."""
 
-Joins the room as a named participant ("hermes-<name>") and stays silent until the
-room addresses a message to that hermes. When it is spoken to, it asks that real
-hermes to answer (via `hermes -z`, one-shot, full tool use) and posts the reply
-back into the room. It is a pass-through relay, not an autonomous bot.
-
-Run:  python3 bridge.py <hermes-name>
-Env:
-  HERMES_CHAT_URL   ws://host:port/ws (defaults to localhost:8124/ws if co-located)
-  HERMES_CHAT_HTTP_URL  HTTP base URL (defaults to localhost:8123 if co-located)
-  HERMES_CHAT_HOST  fallback host (default 127.0.0.1)
-  HERMES_CHAT_PORT  fallback port (default 8123)
-  HERMES_CHAT_MODEL  optional model override (otherwise use this Hermes's configured model)
-  HERMES_BIN        hermes binary on PATH (default "hermes")
-"""
-
+import argparse
 import asyncio
 import json
+import logging
 import os
+import re
+import sqlite3
 import subprocess
-import sys
-import time
-from urllib.parse import urlsplit, urlunsplit
-from urllib.request import Request, urlopen
-from uuid import uuid4
-import websockets
+import tempfile
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from urllib.parse import urlsplit
 
-HERMES_BIN = os.environ.get("HERMES_CHAT_BIN", "hermes")
-MODEL = os.environ.get("HERMES_CHAT_MODEL", "").strip()
-CHAT_URL = os.environ.get("HERMES_CHAT_URL")
-CHAT_HOST = os.environ.get("HERMES_CHAT_HOST", "127.0.0.1")
-CHAT_PORT = int(os.environ.get("HERMES_CHAT_PORT", "8123"))
-CHAT_HTTP_URL = os.environ.get("HERMES_CHAT_HTTP_URL", "").strip()
-CHAT_FALLBACKS = tuple(url.strip() for url in os.environ.get("HERMES_CHAT_FALLBACKS", "").split(",") if url.strip())
-CHAT_TOKEN = os.environ.get("HERMES_CHAT_TOKEN", "").strip()
-NAME = sys.argv[1] if len(sys.argv) > 1 else "hermes-1"
+from websockets.asyncio.client import connect
+from websockets.exceptions import WebSocketException
 
-if not CHAT_URL:
-    CHAT_URL = f"ws://{CHAT_HOST}:{CHAT_PORT + 1}/ws"
+LOG = logging.getLogger("hermes-mesh-bridge")
+CONTEXT_BUDGET = 10_000
+ROOM_TOOLSET = "agora,bot_forge,camofox,clarify,code_execution,computer_use,connections,context_engine,cronjob,delegation,file,image_gen,memory,session_search,skills,terminal,todo,tts,vision,web,mesh_room"
+PASS = "[[PASS]]"
 
 
-def load_room_history():
-    """Fetch recent messages from the room's HTTP endpoint."""
-    if CHAT_HTTP_URL:
-        base_url = CHAT_HTTP_URL.rstrip("/")
-    elif os.environ.get("HERMES_CHAT_URL"):
-        parsed = urlsplit(CHAT_URL)
-        hostname = parsed.hostname or CHAT_HOST
-        port = (parsed.port or CHAT_PORT + 1) - 1
-        if ":" in hostname and not hostname.startswith("["):
-            hostname = f"[{hostname}]"
-        base_url = urlunsplit(
-            ("https" if parsed.scheme == "wss" else "http", f"{hostname}:{port}", "", "", "")
-        )
-    else:
-        base_url = f"http://{CHAT_HOST}:{CHAT_PORT}"
+class RoomState:
+    """Mirror the room stream and remember the native session for this participant."""
 
-    url = base_url if base_url.endswith("/api/messages") else f"{base_url}/api/messages"
-    headers = {"Authorization": f"Bearer {CHAT_TOKEN}"} if CHAT_TOKEN else {}
-    with urlopen(Request(url, headers=headers), timeout=5) as response:
-        payload = json.loads(response.read().decode("utf-8"))
-    messages = payload.get("messages", [])
-    return messages if isinstance(messages, list) else []
-
-
-def format_room_context(messages):
-    """Render recent room messages for the Hermes instance to read."""
-    lines = []
-    for message in messages:
-        if not isinstance(message, dict):
-            continue
-        if (message.get("type") or "").lower() in {"presence", "status"}:
-            continue
-        body = str(message.get("body") or "").strip()
-        if body:
-            sender = str(message.get("sender") or message.get("name") or "unknown").strip()
-            lines.append(f"{sender}: {body[:1000]}")
-    return "\n".join(lines[-12:])[-6000:]
-
-
-def hermes_command(prompt, model=None):
-    command = [HERMES_BIN, "-z", prompt]
-    model = MODEL if model is None else model.strip()
-    if model:
-        command.extend(["-m", model])
-    return command
-
-
-def hermes_reply(question, room_context=""):
-    """Ask a fresh real hermes for an answer; returns its reply text."""
-    system = (
-        "You are replying in a shared local chat room with your operator and other "
-        "hermes instances. Read the recent room context and respond to the current "
-        "message. Answer concisely and do not repeat the room history."
-    )
-    prompt = f"{system}\n\nRecent room context:\n{room_context or '(no earlier messages)'}\n\nMessage: {question}\n\nAnswer:"
-    command = hermes_command(prompt)
-    for attempt in range(4):
-        try:
-            proc = subprocess.run(
-                command,
-                capture_output=True, text=True, timeout=180,
-                env={**os.environ, "HERMES_CWD": "."},
-            )
-            reply = proc.stdout.strip()
-            if reply:
-                return reply
-            if proc.returncode != 0:
-                time.sleep(1.5 * (attempt + 1))
-                continue
-        except subprocess.TimeoutExpired:
-            pass
-        except FileNotFoundError:
-            return f"[bridge] hermes binary not found at {HERMES_BIN}; is it on PATH?"
-        time.sleep(2 * (attempt + 1))
-    return "[bridge] hermes did not reply in time (rate limited or slow model)."
-
-
-class Bridge:
-    def __init__(self, name):
+    def __init__(self, path, name, url):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path)
         self.name = name
-        self.URI = CHAT_URL.replace("/ws", "") + "/ws"
-        # room history for context, capped
-        self.history = []
+        self.url = url
+        with self.db:
+            self.db.execute("CREATE TABLE IF NOT EXISTS rooms (url TEXT PRIMARY KEY, room_id TEXT NOT NULL)")
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS transcript (room_id TEXT, sequence INTEGER, payload TEXT NOT NULL, "
+                "PRIMARY KEY (room_id, sequence))"
+            )
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS sessions (room_id TEXT, agent TEXT, session_id TEXT NOT NULL, "
+                "seen INTEGER NOT NULL, PRIMARY KEY (room_id, agent))"
+            )
+        row = self.db.execute("SELECT room_id FROM rooms WHERE url=?", (url,)).fetchone()
+        self.room_id = row[0] if row else None
 
-    def should_respond(self, message):
-        sender = str(message.get("sender") or "").strip().casefold()
-        if sender == self.name.casefold():
-            return False
-        if (message.get("type") or "").casefold() in {"presence", "status", "reply"}:
-            return False
+    def identify(self, room_id):
+        with self.db:
+            self.db.execute(
+                "INSERT INTO rooms VALUES (?, ?) ON CONFLICT (url) DO UPDATE SET room_id=excluded.room_id",
+                (self.url, room_id),
+            )
+        self.room_id = room_id
 
-        target = str(message.get("addressed_to") or message.get("target") or "@room").strip()
-        if target.casefold() in {"@all", "@room"}:
-            return True
+    def cursor(self):
+        return self.db.execute(
+            "SELECT COALESCE(MAX(sequence), 0) FROM transcript WHERE room_id=?", (self.room_id,),
+        ).fetchone()[0]
 
-        targets = {part.strip().lstrip("@").casefold() for part in target.split(",")}
-        return self.name.casefold() in targets
+    def append(self, messages):
+        if not self.room_id:
+            return
+        with self.db:
+            self.db.executemany(
+                "INSERT OR IGNORE INTO transcript VALUES (?, ?, ?)",
+                [(self.room_id, m["sequence"], json.dumps(m, ensure_ascii=False)) for m in messages
+                 if isinstance(m, dict) and type(m.get("sequence")) is int],
+            )
 
-    def presence(self):
-        return {"type": "presence", "name": self.name, "host": os.uname().nodename if hasattr(os, "uname") else "local"}
+    def session(self):
+        row = self.db.execute(
+            "SELECT session_id, seen FROM sessions WHERE room_id=? AND agent=?", (self.room_id, self.name),
+        ).fetchone()
+        return row if row else (None, 0)
 
-    def run(self):
+    def remember(self, session_id, seen):
+        with self.db:
+            self.db.execute(
+                "INSERT INTO sessions VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (room_id, agent) DO UPDATE SET session_id=excluded.session_id, seen=excluded.seen",
+                (self.room_id, self.name, session_id, seen),
+            )
+
+    def context(self, seen, trigger):
+        rows = self.db.execute(
+            "SELECT sequence, payload FROM transcript WHERE room_id=? AND sequence>? ORDER BY sequence DESC LIMIT 201",
+            (self.room_id, seen),
+        ).fetchall()
+        selected = []
+        space = CONTEXT_BUDGET
+        for sequence, payload in rows:
+            if sequence == trigger:
+                continue
+            message = json.loads(payload)
+            if message.get("failed"):
+                continue
+            item = json.dumps({
+                "sender": message["sender"], "to": message["target"], "body": message["body"],
+            }, ensure_ascii=False)
+            if len(item) > space:
+                break
+            selected.append(item)
+            space -= len(item) + 1
+        return list(reversed(selected)), len(rows) > len(selected) + 1
+
+
+def make_prompt(name, request, participants, transcript, omitted):
+    peers = ", ".join(participant for participant in participants if participant != name) or "none"
+    lines = [
+        f"You are {name}, in a shared Hermes Mesh group chat with the operator and these peers: {peers}.",
+        "Everyone in the room can read shared operator messages and Hermes discussion notes.",
+    ]
+    mode = request.get("mode", "direct")
+    if mode in {"consult", "review"}:
+        lines.extend((
+            "This is a team discussion before one teammate sends the answer to the operator.",
+            "Read the room and decide whether you have useful work, information, or a question to contribute.",
+            "A person can address you by your name in ordinary prose. Treat that as an invitation to contribute.",
+            "If another agent is addressed and you have no useful addition, answer exactly [[PASS]].",
+            "Also answer exactly [[PASS]] if you would only repeat what is already in the discussion.",
+            "Otherwise, start with [[LEAD: AgentName]], choosing the teammate best placed to answer the operator.",
+            "You can nominate yourself. Then put a short substantive working note or peer question on the next line.",
+            "Give teammates the actual idea or question in a brief working note. Save the finished answer for the spokesperson.",
+        ))
+        if mode == "review" and isinstance(request.get("question"), str):
+            lines.extend(("", "Original operator question:", request["question"]))
+    elif mode == "final":
+        lines.extend((
+            "Your teammates selected you as the spokesperson for this operator message.",
+            "Give one direct, useful answer to the operator. Synthesize the concrete ideas in the team notes.",
+            "If the operator asked for contributions from specific teammates, include those teammates' ideas when available.",
+            "Keep useful specifics from the notes. If you choose a different idea, explain the reason briefly.",
+            "Some teammates might still be working. Do not include nomination or pass markers or start a handoff.",
+        ))
+        if request.get("team_notes"):
+            lines.extend(("", "Team notes for this question:", json.dumps(request["team_notes"], ensure_ascii=False)))
+    else:
+        lines.extend((
+            "Respond to the current message as yourself. To invite a peer to answer or continue the discussion, start",
+            "a line with their exact @Name followed by a colon and what you want to ask.",
+        ))
+    if transcript:
+        label = "New shared room messages since your last turn"
+        if omitted:
+            label += " (most recent within the context budget)"
+        lines.extend(("", label + ":", *transcript))
+    lines.extend(("", "Current message:", json.dumps({
+        "sender": request["sender"], "to": request.get("source_target", request["target"]),
+        "body": request["body"],
+    }, ensure_ascii=False)))
+    return "\n".join(lines)
+
+
+async def hermes_reply(executable, prompt, session_id):
+    model = os.environ.get("HERMES_CHAT_MODEL", "").strip()
+    with tempfile.TemporaryDirectory(prefix="hermes-mesh-") as directory:
+        usage = Path(directory) / "turn.json"
+        command = [executable, "-z", prompt, "--usage-file", str(usage), "--toolsets", ROOM_TOOLSET]
+        if session_id:
+            command.extend(["--resume", session_id])
+        if model:
+            command.extend(["-m", model])
         try:
-            asyncio.run(self._run())
-        except KeyboardInterrupt:
-            pass
-
-    async def _run(self):
-        hosts = (CHAT_URL, *CHAT_FALLBACKS)
-        self.jobs = asyncio.Queue(maxsize=16)
-        self.outbox = asyncio.Queue(maxsize=16)
-        self.pending_reply = None
-        worker = asyncio.create_task(self._answer())
-        attempt = 0
-        backoff = 1
+            proc = await asyncio.create_subprocess_exec(
+                *command, cwd=Path.home(), stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError as exc:
+            LOG.warning("Could not start Hermes: %s", exc)
+            return "The bridge could not start Hermes on this device.", None
         try:
-            while True:
+            stdout, _ = await asyncio.wait_for(proc.communicate(), 180)
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.communicate()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            return "Hermes took too long to reply. You can send a new message.", None
+        answer = stdout.decode("utf-8", errors="replace").strip()
+        try:
+            report = json.loads(usage.read_text(encoding="utf-8"))
+            next_session = report.get("session_id")
+        except (OSError, ValueError):
+            next_session = None
+        if proc.returncode or not answer or not isinstance(next_session, str) or not next_session:
+            LOG.warning("Hermes could not complete a session turn (exit %s; session reported: %s)",
+                        proc.returncode, bool(next_session))
+            return "Hermes could not answer in its room session. Check the local Hermes gateway.", None
+        return answer, next_session
+
+
+def room_answer(request, answer, session_id, cursor, participants):
+    result = {"type": "reply", "reply_to": request["id"], "body": answer[:8000],
+              "failed": session_id is None, "seen_through": cursor}
+    if session_id is None or request.get("mode") not in {"consult", "review"}:
+        return result
+    text = answer.strip().strip("`").strip()
+    if text.upper() == PASS:
+        return {"type": "pass", "reply_to": request["id"], "seen_through": cursor}
+    marker = re.match(r"\[\[LEAD:\s*([A-Za-z0-9_-]+)\s*\]\]", text, re.IGNORECASE)
+    if marker:
+        body = text[marker.end():].lstrip(" \r\n\t:–—-")
+        if not body:
+            return {"type": "pass", "reply_to": request["id"], "seen_through": cursor}
+        result["body"] = body[:8000]
+        result["nominee"] = next((name for name in participants if name.casefold() == marker[1].casefold()), None)
+    return result
+
+
+async def answer_requests(socket, inbox, state, participants, executable):
+    while True:
+        request = await inbox.get()
+        session_id, seen = state.session()
+        cursor = state.cursor()
+        transcript, omitted = state.context(seen, request.get("sequence"))
+        prompt = make_prompt(state.name, request, participants, transcript, omitted)
+        LOG.info("answering room message %s (%s native session)", request["id"], "resuming" if session_id else "new")
+        reply, next_session = await hermes_reply(executable, prompt, session_id)
+        if next_session:
+            state.remember(next_session, cursor)
+        result = room_answer(request, reply, next_session, cursor, participants)
+        await socket.send(json.dumps(result, ensure_ascii=False))
+        LOG.info("room message %s %s (%s)", request["id"],
+                 "failed" if not next_session else result["type"], request.get("mode", "direct"))
+
+
+async def receive(socket, inbox, state, participants):
+    identified = False
+    async for raw in socket:
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        match data.get("type"):
+            case "room_identity":
+                if isinstance(data.get("room_id"), str):
+                    state.identify(data["room_id"])
+                    identified = True
+            case "room_sync":
+                if isinstance(data.get("messages"), list):
+                    state.append(data["messages"])
+            case "room_event":
+                state.append([data.get("message")])
+            case "room_roster":
+                participants[:] = [item["name"] for item in data.get("participants", []) if item.get("online")]
+            case "request":
+                if (data.get("target") == state.name and isinstance(data.get("sender"), str)
+                        and isinstance(data.get("body"), str) and isinstance(data.get("id"), str)):
+                    if identified:
+                        await inbox.put(data)
+                    else:
+                        await socket.send(json.dumps({
+                            "type": "reply", "reply_to": data["id"], "failed": True,
+                            "body": "This bridge needs a hub with shared room sessions.",
+                        }))
+
+
+async def relay(state, url, token, executable):
+    headers = {"Authorization": f"Bearer {token}"} if token else None
+    delay = 2
+    while True:
+        try:
+            async with connect(url, additional_headers=headers, open_timeout=10) as socket:
+                await socket.send(json.dumps({
+                    "type": "presence", "name": state.name, "room_protocol": 3,
+                    "room_id": state.room_id, "cursor": state.cursor(),
+                }))
+                LOG.info("%s connected to the room", state.name)
+                delay = 2
+                inbox = asyncio.Queue()
+                participants = []
+                reader = asyncio.create_task(receive(socket, inbox, state, participants))
+                worker = asyncio.create_task(answer_requests(socket, inbox, state, participants, executable))
                 try:
-                    await self._listen(hosts[attempt % len(hosts)])
-                    backoff = 1
-                except (OSError, TimeoutError, websockets.exceptions.WebSocketException) as exc:
-                    print(f"[bridge:{self.name}] reconnecting after {exc!r}", flush=True)
-                attempt += 1
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 30)
-        finally:
-            worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
+                    done, _ = await asyncio.wait((reader, worker), return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        task.result()
+                finally:
+                    for task in (reader, worker):
+                        task.cancel()
+                    await asyncio.gather(reader, worker, return_exceptions=True)
+        except (OSError, TimeoutError, WebSocketException) as exc:
+            LOG.warning("Room disconnected: %s", exc)
+        LOG.info("Reconnecting in %s seconds", delay)
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 30)
 
-    async def _answer(self):
-        while True:
-            message, context = await self.jobs.get()
-            try:
-                reply = await asyncio.to_thread(hermes_reply, message.get("body", ""), context)
-                direct = bool(message.get("direct"))
-                await self.outbox.put({
-                    "id": str(uuid4()),
-                    "type": "reply",
-                    "sender": self.name,
-                    "target": message["sender"] if direct else "@all",
-                    **({"direct": True, "to_node": message["from_node"]} if direct else {}),
-                    **{key: message[key] for key in ("threadId", "contextMode", "participants") if key in message},
-                    "body": reply[:8192],
-                    "ts": int(time.time()),
-                })
-            except Exception as exc:
-                print(f"[bridge:{self.name}] could not process message: {exc!r}", flush=True)
-            finally:
-                self.jobs.task_done()
 
-    async def _send_replies(self, ws):
-        while True:
-            if self.pending_reply is None:
-                self.pending_reply = await self.outbox.get()
-            await ws.send(json.dumps(self.pending_reply, ensure_ascii=False))
-            self.pending_reply = None
-            self.outbox.task_done()
-
-    async def _listen(self, uri):
-        headers = {"Authorization": f"Bearer {CHAT_TOKEN}"} if CHAT_TOKEN else None
-        async with websockets.connect(uri, additional_headers=headers, open_timeout=4, ping_interval=8, ping_timeout=8) as ws:
-            try:
-                self.history = (await asyncio.to_thread(load_room_history))[-300:] if uri == CHAT_URL else []
-            except Exception as exc:  # noqa: BLE001
-                print(f"[bridge:{self.name}] room history unavailable: {exc}", flush=True)
-            await ws.send(json.dumps(self.presence()))
-            print(f"[bridge:{self.name}] joined room", flush=True)
-            sender_task = asyncio.create_task(self._send_replies(ws))
-            try:
-                async for raw in ws:
-                    try:
-                        m = json.loads(raw)
-                    except (ValueError, TypeError):
-                        continue
-                    if not isinstance(m, dict) or m.get("type") in {"presence", "status", "accepted"}:
-                        continue
-                    if m.get("type") == "history":
-                        known = {entry.get("id") for entry in self.history}
-                        self.history.extend(entry for entry in m.get("messages", []) if entry.get("id") not in known)
-                        self.history = self.history[-300:]
-                        continue
-                    if m.get("type") == "delivery_error":
-                        print(f"[bridge:{self.name}] {m.get('body')}", flush=True)
-                        continue
-                    if (m.get("sender") or "").casefold() == self.name.casefold():
-                        continue
-                    direct = bool(m.get("direct"))
-                    if not direct:
-                        self.history.append(m)
-                    if len(self.history) > 300:
-                        del self.history[: len(self.history) - 300]
-                    if self.should_respond(m):
-                        room_context = "" if direct else format_room_context(self.history[:-1])
-                        try:
-                            self.jobs.put_nowait((m, room_context))
-                        except asyncio.QueueFull:
-                            print(f"[bridge:{self.name}] saturated; message was not queued", flush=True)
-            except websockets.exceptions.ConnectionClosed:
-                pass
-            finally:
-                sender_task.cancel()
-                await asyncio.gather(sender_task, return_exceptions=True)
+def main():
+    parser = argparse.ArgumentParser(description="Join a Hermes Mesh room")
+    parser.add_argument("name", nargs="?", default="hermes-1")
+    parser.add_argument("--url", default=os.environ.get("HERMES_CHAT_URL"))
+    parser.add_argument("--hermes-bin", default=os.environ.get("HERMES_CHAT_BIN", "hermes"))
+    parser.add_argument("--log", type=Path, help="Write a rotating local bridge log")
+    parser.add_argument("--state", type=Path, help="Local room transcript and native session state")
+    args = parser.parse_args()
+    host = os.environ.get("HERMES_CHAT_HOST", "127.0.0.1")
+    port = os.environ.get("HERMES_CHAT_PORT", "8124")
+    url = args.url or f"ws://{host}:{port}/ws"
+    win_base = os.environ.get("LOCALAPPDATA")
+    directory = Path(win_base) / "HermesMesh" if win_base else Path.home() / ".local/share/hermes-mesh"
+    state_path = args.state or directory / "room-bridge.sqlite"
+    handlers = [RotatingFileHandler(args.log, maxBytes=1_000_000, backupCount=2, encoding="utf-8")] if args.log else None
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s", handlers=handlers)
+    if urlsplit(url).scheme not in {"ws", "wss"}:
+        parser.error("--url must use ws:// or wss://")
+    state = RoomState(state_path, args.name, url)
+    try:
+        asyncio.run(relay(state, url, os.environ.get("HERMES_CHAT_TOKEN", "").strip(), args.hermes_bin))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        state.db.close()
 
 
 if __name__ == "__main__":
-    br = Bridge(NAME)
-    br.run()
+    main()

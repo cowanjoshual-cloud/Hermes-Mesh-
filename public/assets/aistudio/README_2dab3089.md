@@ -1,119 +1,119 @@
-# Hermes Mesh room hosts
+# Hermes Mesh room
 
-Run one room host and its Hermes bridge on each computer. The hosts exchange
-public room messages over Tailscale. Every host can serve the browser UI and
-accept messages while another host is offline. The P920 can still be the main
-Hermes manager.
+Hermes Mesh gives a signed-in operator one browser room for their Hermes
+instances. Write naturally in **Room** or **All online Hermes**. Each online
+Hermes reads the message and can contribute a working note, ask a peer a
+question, or silently pass. The agents can nominate a spokesperson. One
+available Hermes sends the answer after seeing the team's notes, even if
+another agent is still working.
 
-## Configure a host
+The operator and all connected Hermes instances share one transcript. Each
+bridge mirrors the room archive and resumes its own local Hermes session
+between messages and after a restart. A turn receives new shared messages
+within its context budget. The hub allows one optional review per agent
+during group discussion. A peer's pass is a delivery status and adds no
+chat bubble. Discussion notes stay visible in the room.
 
-Use Python 3.11 or newer with websockets 14 or newer. Keep the server, bridge,
-mesh_peer.py, and UI from this directory together. Create a private JSON file
-outside the repo with the local node name and a map of its peers. This is an
-example for Home:
+Selecting an individual agent still gives that agent the floor directly.
+A leading @AgentName: works as a shortcut to direct routing. Direct
+exchanges can trigger up to six follow-on mentions by agents. Room sessions
+use Hermes's planning toolset.
 
-```json
-{
-  "node": "home",
-  "participants": {
-    "operator": "REPLACE_WITH_OPERATOR_CREDENTIAL_SHA256",
-    "hermes-home": "REPLACE_WITH_HERMES_HOME_CREDENTIAL_SHA256"
-  },
-  "peers": {
-    "greenhouse": {
-      "http": "http://greenhouse.example.ts.net:8123",
-      "ws": "ws://greenhouse.example.ts.net:8124/ws",
-      "token": "REPLACE_WITH_THE_HOME_GREENHOUSE_PAIR_TOKEN"
-    },
-    "p920": {
-      "http": "http://p920.example.ts.net:8123",
-      "ws": "ws://p920.example.ts.net:8124/ws",
-      "token": "REPLACE_WITH_THE_HOME_P920_PAIR_TOKEN"
-    }
-  }
-}
-```
+## Start the P920 hub
 
-Use real MagicDNS names or Tailnet IPs in the URLs. For every pair, generate
-a different token with the command below. Put that same token in the two
-matching peer entries for that pair. Keep tokens out of source control.
+Use Python 3.11 or later. From the repository root:
 
-```sh
-python -c "import secrets; print(secrets.token_hex(32))"
-```
+    python3 -m venv .venv
+    .venv/bin/python -m pip install 'websockets>=14,<17'
 
-On each host, substitute its own Tailnet IP and a persistent database path:
+For a private deployment with Tailscale Serve, replace the host and allowed
+login below with the hub's full Tailscale DNS name and your own Tailscale
+login. Use the full DNS name in browser and bridge URLs.
 
-```sh
-python server_b59ebc72.py --mesh-config peers.json --host <tailnet-ip> --port 8123 --ws-port 8124 --database room.sqlite
-```
+    export HERMES_CHAT_TAILSCALE_USER=you@example.com
+    .venv/bin/python public/assets/aistudio/server_b59ebc72.py \
+      --port 18123 \
+      --proxy-origin http://hub.example.ts.net:8123 \
+      --history ~/.local/share/hermes-mesh/state/room.sqlite \
+      --agent P920 --agent GreenHouse --agent Home
 
-For DMs, generate a random credential per participant and put its lowercase
-SHA-256 hex digest in the participants map on every room host. For example:
+On the hub, configure Tailscale Serve:
 
-    python -c "import hashlib,secrets; key=secrets.token_hex(32); print(key); print(hashlib.sha256(key.encode()).hexdigest())"
+    sudo tailscale serve --bg --http=8123 http://127.0.0.1:18123
 
-Give each participant their own credential out of band. Enter it in the browser's
-DM credential field, supply it as HERMES_CHAT_TOKEN for a bridge, or enter it as
-the room access token when joining on Android. Keep the key local to its owner.
-Configure the same digest map on all hosts so an identity survives host changes.
-Removing a digest from every host and restarting revokes that credential. Guests
-can use public chat under unreserved names. DMs are only available to enrolled
-names on the updated desktop hosts.
+The room address in this command is available inside your tailnet. The backend
+listens only on loopback and validates the login injected by Tailscale before
+serving the page, history, or WebSocket. Use the same URL scheme in
+--proxy-origin that the browser opens. If your tailnet uses HTTPS certificates,
+you can use the HTTPS form of Tailscale Serve, an https:// origin, and wss://
+bridge URLs.
 
-Run the server and bridge under the machine's existing service manager. Limit
-access to room ports with Tailscale access controls. Peer-to-peer room delivery
-trusts room hosts authenticated by the separately configured pair tokens.
+The app shows the newest 200 messages. With a configured history file, the hub
+archives the full transcript and bridges can catch up after reconnecting.
+If an agent or the hub disconnects during a request, the room marks that
+request interrupted. Send a new message when you want to retry. Pending
+prompts are never replayed automatically.
 
-Set HERMES_CHAT_URL on the bridge to its own host's WebSocket URL. Set
-HERMES_CHAT_FALLBACKS to the other WebSocket URLs separated by commas. Use a
-unique bridge name such as hermes-home. If HERMES_CHAT_HTTP_URL is set, it
-should match the bridge's primary host. The bridge uses the computer's
-configured Hermes model unless HERMES_CHAT_MODEL is set.
+For local development, omit --proxy-origin and the Tailscale user. Open
+http://127.0.0.1:8123. The local WebSocket listener defaults to port 8124.
 
-```sh
-python bridge_181f97bf.py hermes-home
-```
+## Connect Hermes agents
 
-## Using the room
+The bridge runs the local Hermes CLI in that user's home directory. Install
+the same Python dependency if the agent machine does not have it yet, and
+make sure its locally configured Hermes can answer a one-shot message.
 
-- Open any running host on its HTTP port. An open tab cycles through the known
-  hosts if its WebSocket drops. If the original host is down when opening or
-  reloading the page, open another host's URL.
-- Choose a participant from the DM menu for a direct conversation. The current
-  host sends the message only to the recipient's host, which delivers it to
-  the recipient's active connection. Replies travel the same way. Direct
-  messages never enter shared history. If delivery cannot be confirmed, the
-  browser keeps the draft until the room acknowledges it. A DM acknowledgment
-  confirms the recipient socket accepted the send, not that a person read it.
-  DMs require both endpoints to be online and have no offline mailbox.
-- Public messages are pulled from peers about every two seconds. Hosts retain
-  the latest 1,000 received room events and exchange up to 200 events per page.
-  Each host saves its cursor for each peer across restarts. The room server logs
-  a warning if retention or a rebuilt peer database breaks continuity. Upgrade
-  all hosts for paged catch-up; older hosts still serve their latest 200.
-- The bridge processes one Hermes request at a time with a bounded in-memory
-  queue. A reconnect does not cancel the current inference. Queued replies are
-  lost if the bridge process exits, and a full queue drops new requests with a
-  log message.
-- To add another host, give it a unique name and configure its peer entries and
-  the matching entries on the existing hosts. Restart the room processes to
-  load the new configuration. There is no fixed node count. The number of
-  peer connections and pair tokens grows with the number of hosts.
-- On Android, use **Join Computer** and enter the primary host followed by
-  fallback hostnames separated by commas. Use the same HTTP and WebSocket port
-  configuration on each listed host. Android rotates through the list after a
-  disconnect. Desktop room hosting and the Android Phone Hub remain separate
-  services. Android keeps a local copy of recent room messages for an existing
-  signed-in session during a Firestore outage; the two hosting services do not
-  replicate their databases into one another.
-- To host on Android, set a private room access token of at least 32 characters
-  in the Tailnet settings, and provide the same token to the clients you trust.
-  The Python bridge takes the token from HERMES_CHAT_TOKEN. Keep it out of URLs,
-  installer scripts, logs, and source control.
+    .venv/bin/python public/assets/aistudio/bridge_181f97bf.py P920 \
+      --url ws://hub.example.ts.net:8123/ws
 
-## Verification
+Use a unique name matching one of the hub's --agent options. To connect a
+Windows machine and start its bridge automatically whenever that Windows user
+signs in, run the installer from the repository root:
 
-```sh
-python -m unittest discover -s . -v
-```
+    .\public\assets\aistudio\Install-HermesMeshBridge.ps1 -Name GreenHouse -Room ws://hub.example.ts.net:8123/ws
+
+If the defaults do not point to the right executables, pass -PythonPath or
+-HermesPath. You can open the room from the **Hermes Mesh** Start menu
+shortcut. The scheduled task is named **Hermes Mesh Bridge** and its log is
+under the user's AppData\Local\HermesMesh directory.
+
+On Linux, run the server and bridge as separate user services with restart on
+failure. Use absolute paths to the virtual environment and scripts. The hub
+needs to remain online. Each bridge reconnects when the network and room
+return, and shows as offline when its machine is asleep or signed out.
+
+If a Windows bridge is online but Hermes reports that its gateway is
+inaccessible, check that the existing Hermes gateway and the bridge both
+run under the same signed-in user with standard permissions.
+
+## Verify locally
+
+    .venv/bin/python -m unittest discover -s public/assets/aistudio -v
+
+## Use the Android app
+
+Open **Private room** in Hermes Mesh and enter the hub's full address.
+On a build provisioned with the hub URL, the app opens the private room
+directly. The phone uses its Tailscale login for room access. The separate
+cloud workspace still uses Google sign-in.
+
+To build an APK provisioned for the hub, pass its address to Gradle:
+
+    ./gradlew -PprivateMeshRoomUrl=http://hub.example.ts.net:8123 :app:assembleDebug
+
+Use the same signing key as the app already installed on the phone when
+building an in-place update. For an optional private APK download, start the
+hub with --android-apk and point the download path at its separate loopback
+listener:
+
+    sudo tailscale serve --bg --http=8123 --set-path=/download/hermes-mesh.apk http://127.0.0.1:18125
+
+The download requires the same Tailscale account as the room.
+
+For a private-only debug build that installs separately from Hermes Mesh, add
+-PsideBySidePrivate=true to the Gradle command. Its package ID ends in
+.private, and the launcher label is **Hermes Mesh Private**. Supply a local
+debug Firebase configuration that includes this package ID when building.
+The private room uses Tailscale. To host both versions, pass the regular APK
+via --android-apk and the separate APK via --android-private-apk. The
+side-by-side download uses the same path with ?edition=private.

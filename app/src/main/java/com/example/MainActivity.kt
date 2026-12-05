@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -76,10 +77,13 @@ import com.example.model.LiveBlueprintState
 import com.example.model.TailnetSettings
 import com.example.model.ThreadMode
 import com.example.service.HermesMeshService
+import androidx.compose.runtime.saveable.rememberSaveable
 import com.example.ui.MeshViewModel
+import com.example.ui.PrivateRoomViewModel
 import com.example.ui.screens.AgentManagerScreen
 import com.example.ui.screens.AuthSplashScreen
 import com.example.ui.screens.ForgeScreen
+import com.example.ui.screens.PrivateRoomScreen
 import com.example.ui.screens.RoomScreen
 import com.example.ui.screens.TailnetSheet
 import com.example.ui.theme.HermesMeshTheme
@@ -126,6 +130,20 @@ class MainActivity : ComponentActivity() {
         configureAppCheck(this, intent)
         enableEdgeToEdge()
         setContent {
+            val privateRoom: PrivateRoomViewModel = viewModel()
+            var showPrivateRoom by rememberSaveable {
+                mutableStateOf(BuildConfig.PRIVATE_ROOM_ONLY || privateRoom.state.value.address.isNotBlank())
+            }
+            if (showPrivateRoom) {
+                HermesMeshTheme(blueprint = LiveBlueprintState()) {
+                    PrivateRoomScreen(
+                        privateRoom,
+                        onOpenWorkspace = if (BuildConfig.PRIVATE_ROOM_ONLY) null else ({ showPrivateRoom = false })
+                    )
+                }
+                return@setContent
+            }
+            BackHandler(enabled = privateRoom.state.value.address.isNotBlank()) { showPrivateRoom = true }
             val app = application as HermesMeshApp
             val currentUser by Firebase.auth.authStateFlow()
                 .collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
@@ -139,6 +157,7 @@ class MainActivity : ComponentActivity() {
                     AuthSplashScreen(
                         currentUser = activeUser,
                         initialOperatorName = localSettings.operatorName,
+                        onOpenPrivateRoom = { showPrivateRoom = true },
                         onConfirmAndBoot = { confirmedName, _ ->
                             app.repository.updateSettings {
                                 it.copy(
@@ -183,6 +202,7 @@ class MainActivity : ComponentActivity() {
                         HermesMeshRoot(
                             viewModel = meshViewModel,
                             userEmail = activeUser.email,
+                            onOpenPrivateRoom = { showPrivateRoom = true },
                             onBlueprintChanged = { activeBlueprint = it },
                             onSignOut = {
                                 signOutUser(
@@ -207,6 +227,7 @@ private fun HermesMeshRoot(
     viewModel: MeshViewModel,
     userEmail: String?,
     onBlueprintChanged: (LiveBlueprintState) -> Unit,
+    onOpenPrivateRoom: () -> Unit,
     onSignOut: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -486,6 +507,10 @@ private fun HermesMeshRoot(
             userEmail = userEmail,
             onDismiss = { showTailnetSheet = false },
             onOpenTailscaleApp = viewModel::openTailscaleApp,
+            onOpenPrivateRoom = {
+                showTailnetSheet = false
+                onOpenPrivateRoom()
+            },
             onAutoFindRoom = {
                 viewModel.runJarvisAutoDiscovery()
                 showToast("Jarvis scanning Tailnet & LAN…")
